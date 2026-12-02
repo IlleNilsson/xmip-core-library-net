@@ -22,8 +22,9 @@
 //! on Unix, a path a listener binds, claimed before it is bound, so
 //! another's or a file of another kind refuses it and only the listener's
 //! own file goes with it (`socket_file`); and a
-//! listener's
-//! accept woken by its stop until it has heard ([`accepting`]); and a login
+//! listener's accept: each connection taken in turn, a failed accept asked
+//! again after a pause, what it takes at once counted, and the accept woken
+//! by its stop until it has heard ([`accepting`]); and a login
 //! a server is offered, with the check it is handed to admit one
 //! ([`login`]); JSON-RPC 2.0, its messages and both its framings, by a
 //! `Content-Length` header and one message a line (`rpc`, the `rpc` feature); on Windows, the one wait for an overlapped operation every

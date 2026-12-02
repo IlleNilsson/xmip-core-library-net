@@ -25,8 +25,10 @@
 //! test passes on its clock ([`pinging`]): a client in memory, what a test
 //! holds an HTTP/2 server to, and a server on a connection a client opened,
 //! what it holds the client to — that each counts its peer's frames in a
-//! span on the Clock its caller handed it.
+//! span on the Clock its caller handed it. And peers that hold a listener
+//! up rather than ask it anything, silent or dribbling ([`holding`]).
 
+pub mod holding;
 pub mod pinging;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
