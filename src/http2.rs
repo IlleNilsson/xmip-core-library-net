@@ -165,6 +165,45 @@ mod tests {
     }
 
     #[test]
+    fn a_body_written_as_it_is_read_goes_a_piece_at_a_time_past_frame_and_window() {
+        // Open problem 38, 2026-12-02: a Message is sent in DATA as it is
+        // read, never gathered, past the frame size and the window.
+        const LENGTH: usize = 300_017;
+        let whole: Vec<u8> = (0..LENGTH)
+            .map(|at| u8::try_from(at % 251).expect("byte"))
+            .collect();
+        let expected = whole.clone();
+        let (near, far) = pair(move |socket| {
+            let mut server = Server::handshake(socket, still()).expect("handshake");
+            let (id, request) = server.next_request().expect("read").expect("one");
+            let arrived = request.body == expected;
+            server.respond(id, &Response::new(201)).expect("answered");
+            server.close();
+            arrived
+        });
+        let mut client = Client::handshake(near, "http", still()).expect("handshake");
+        let mut pieces = 0;
+        let body = crate::http::Streamed::new(LENGTH as u64, |sink| {
+            for piece in whole.chunks(8 * 1024) {
+                pieces += 1;
+                sink.write_all(piece)
+                    .map_err(|failed| crate::NetError::from_io("piece", &failed))?;
+            }
+            Ok::<(), crate::NetError>(())
+        });
+        let answer = client
+            .send_from(&Request::new("PUT", "/big"), body)
+            .expect("answered");
+        assert_eq!((answer.status, pieces), (201, LENGTH.div_ceil(8 * 1024)));
+        assert!(client.stalls() > 0, "the body never met a shut window");
+        client.close();
+        assert!(
+            far.join().expect("thread"),
+            "the body arrived whole and in order"
+        );
+    }
+
+    #[test]
     fn a_goaway_lets_the_taken_stream_finish_and_refuses_the_next() {
         let (near, far) = pair(|socket| {
             let mut server = Server::handshake(socket, still()).expect("handshake");

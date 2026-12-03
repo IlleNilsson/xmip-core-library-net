@@ -3,8 +3,9 @@
 //! connection it is handed — a plain socket, or one the caller wrapped in
 //! TLS.
 //!
-//! A message is `Content-Length` framed as it is written, and closes its
-//! connection unless it names its own `Connection` — `WebDAV` keeps its
+//! A message is `Content-Length` framed as it is written, its body written
+//! on as it is read ([`Streamed`]), and closes its connection unless it
+//! names its own `Connection` — `WebDAV` keeps its
 //! connection for the next method, and says `keep-alive` on both sides. An
 //! answer is read by its length, its chunks or its end; a 1xx, a 204 or a
 //! 304 has no body at all, and an interim answer — a 1xx but 101 — is read
@@ -46,9 +47,11 @@ mod body;
 pub mod date;
 mod message;
 mod response;
+mod streamed;
 mod version;
 
 pub use response::Response;
+pub use streamed::Streamed;
 pub use version::Version;
 
 /// One request, as the asking side builds it and the answering side reads
@@ -134,24 +137,27 @@ pub fn exchange<S: Read + Write>(mut stream: S, request: &Request) -> Result<Res
     read_response(&mut BufReader::new(stream))
 }
 
-/// Write `request` over a connection kept for the next and read its answer
-/// through `connection`, the one reader the connection keeps for its life,
-/// so what it read past one answer is the next one's; and say whether the
-/// connection can carry another: the request says no `Connection: close` —
-/// HTTP/1.1 keeps a connection unless one side says otherwise — and the
-/// connection is spent where the answer closes it, was framed by the
-/// connection's end, or switched it to another protocol (`101`). Until
-/// 2026-11-22 each answer was read through a reader of its own, dropped
-/// with whatever it had read past that answer.
+/// Write `request`'s head over a connection kept for the next, its body
+/// `body` — [`Streamed::held`] over the bytes it holds, or a Message
+/// written on as it is read, its length the `Content-Length` — and read
+/// its answer through `connection`, the one reader the connection keeps
+/// for its life, so what it read past one answer is the next one's; and
+/// say whether the connection can carry another: the request says no
+/// `Connection: close` — HTTP/1.1 keeps a connection unless one side says
+/// otherwise — and the connection is spent where the answer closes it, was
+/// framed by the connection's end, or switched it to another protocol
+/// (`101`). Until 2026-11-22 each answer was read through a reader of its
+/// own, dropped with whatever it had read past that answer.
 ///
 /// # Errors
 ///
-/// As [`exchange`].
-pub fn exchange_kept<S: Read + Write>(
+/// As [`exchange`], and where `body` could not be written whole.
+pub fn exchange_kept<S: Read + Write, E: From<NetError>>(
     connection: &mut BufReader<S>,
     request: &Request,
-) -> Result<(Response, bool), NetError> {
-    write(connection.get_mut(), request, false)?;
+    body: Streamed<'_, E>,
+) -> Result<(Response, bool), E> {
+    write(connection.get_mut(), request, body, false)?;
     let (answer, framing) = read_answer(connection)?;
     let closed = answer
         .header_value("connection")
@@ -167,22 +173,26 @@ pub fn exchange_kept<S: Read + Write>(
 ///
 /// Where the connection broke.
 pub fn write_request(writer: &mut impl Write, request: &Request) -> Result<(), NetError> {
-    write(writer, request, true)
+    write(writer, request, Streamed::held(&request.body), true)
 }
 
-/// `request` written, saying the connection closes after it where `close`
-/// and the request names no `Connection` of its own.
-fn write(writer: &mut impl Write, request: &Request, close: bool) -> Result<(), NetError> {
+/// `request`'s head written, its body `body`, saying the connection closes
+/// after it where `close` and the request names no `Connection` of its own.
+fn write<E: From<NetError>>(
+    writer: &mut impl Write,
+    request: &Request,
+    body: Streamed<'_, E>,
+    close: bool,
+) -> Result<(), E> {
     let first = format!("{} {} HTTP/1.1", request.method, request.target());
     let message = Message {
         first: &first,
         headers: &request.headers,
-        body: &request.body,
         trailers: &[],
         close,
         bodiless: false,
     };
-    write_message(writer, &message, "the request")
+    write_message(writer, &message, body, "the request")
 }
 
 /// Write `response`, flushed, as [`write_request`] writes a request; an
@@ -201,12 +211,16 @@ pub fn write_response(writer: &mut impl Write, response: &Response) -> Result<()
     let message = Message {
         first: &first,
         headers: &response.headers,
-        body: &response.body,
         trailers: &response.trailers,
         close: true,
         bodiless: bodiless(response.status),
     };
-    write_message(writer, &message, "the answer")
+    write_message(
+        writer,
+        &message,
+        Streamed::held(&response.body),
+        "the answer",
+    )
 }
 
 /// Read one final answer, the interim answers before it — a 1xx but 101 —
@@ -634,7 +648,7 @@ mod tests {
         ];
         for (answer, reusable) in cases {
             let mut connection = BufReader::new(wire(answer));
-            let (_, kept) = exchange_kept(&mut connection, &request).expect("answered");
+            let (_, kept) = held(&mut connection, &request).expect("answered");
             assert_eq!(kept, reusable, "{}", String::from_utf8_lossy(answer));
             let written = String::from_utf8(connection.into_inner().written).expect("text");
             assert!(!written.contains("Connection:"), "{written}");
@@ -658,15 +672,53 @@ mod tests {
             (apart(&[interim, first, second]), "apart"),
         ] {
             let mut connection = BufReader::new(connection);
-            let (answer, kept) = exchange_kept(&mut connection, &request).expect(how);
+            let (answer, kept) = held(&mut connection, &request).expect(how);
             assert_eq!(
                 (answer.status, answer.body.as_slice(), kept),
                 (200, &b"ok"[..], true),
                 "{how}"
             );
-            let (answer, kept) = exchange_kept(&mut connection, &request).expect(how);
+            let (answer, kept) = held(&mut connection, &request).expect(how);
             assert_eq!((answer.status, kept), (201, true), "{how}");
         }
+    }
+
+    /// `request` on a kept `connection`, the bytes it holds its body.
+    fn held(
+        connection: &mut BufReader<Wire>,
+        request: &Request,
+    ) -> Result<(Response, bool), NetError> {
+        exchange_kept(connection, request, Streamed::held(&request.body))
+    }
+
+    #[test]
+    fn a_body_longer_than_any_buffer_is_written_on_as_it_is_read_and_framed_first() {
+        // Open problem 38, 2026-12-02: a request on a kept connection
+        // carries a Message a piece at a time, its length its framing.
+        const LENGTH: usize = 3 * 64 * 1024 + 17;
+        let whole: Vec<u8> = (0..LENGTH)
+            .map(|at| u8::try_from(at % 251).unwrap_or_default())
+            .collect();
+        let pieces = std::cell::Cell::new(0);
+        let body = Streamed::new(LENGTH as u64, |sink| {
+            for piece in whole.chunks(8 * 1024) {
+                pieces.set(pieces.get() + 1);
+                sink.write_all(piece)
+                    .map_err(|failed| NetError::from_io("piece", &failed))?;
+            }
+            Ok::<(), NetError>(())
+        });
+        let request = Request::new("PUT", "/orders/1").header("Host", "example");
+        let mut connection = BufReader::new(wire(b"HTTP/1.1 201 Created\r\n\r\n"));
+        let (answer, _) = exchange_kept(&mut connection, &request, body).expect("answered");
+        assert_eq!(
+            (answer.status, pieces.get()),
+            (201, LENGTH.div_ceil(8 * 1024))
+        );
+        let written = connection.into_inner().written;
+        let read = read_request(&mut &written[..]).expect("read").expect("one");
+        assert_eq!(read.header_value("content-length"), Some("196625"));
+        assert!(read.body == whole, "the body arrived whole and in order");
     }
 
     #[test]

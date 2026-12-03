@@ -149,7 +149,7 @@ impl<S: Read + Write> Server<S> {
         let head = response_fields(response);
         let trailers = carried(&response.trailers);
         let bodiless = response.body.is_empty();
-        let answered = self.connection.together(|connection| {
+        let answered: Result<(), NetError> = self.connection.together(|connection| {
             connection.send_headers(stream, &head, bodiless && trailers.is_empty())?;
             if !bodiless {
                 connection.send_data(stream, &response.body, trailers.is_empty())?;

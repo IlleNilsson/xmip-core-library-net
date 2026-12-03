@@ -3,7 +3,7 @@
 //! body and trailers — and one request after another on the same
 //! connection until either side goes away.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 use super::Now;
 use super::connection::{Connection, refused};
@@ -12,7 +12,7 @@ use super::frame::MAX_STREAM_ID;
 use super::limits::Limits;
 use super::message::{request_fields, response_of};
 use crate::NetError;
-use crate::http::{Request, Response};
+use crate::http::{Request, Response, Streamed};
 
 /// A client connection over `S`: a socket, or one TLS agreed `h2` on.
 pub struct Client<S: Read + Write> {
@@ -60,6 +60,41 @@ impl<S: Read + Write> Client<S> {
     /// carries `ConnectionAborted`, since nothing was processed and the
     /// request may be sent again on a new connection.
     pub fn send(&mut self, request: &Request) -> Result<Response, NetError> {
+        self.send_from(request, Streamed::held(&request.body))
+    }
+
+    /// Send `request`'s head on a stream of its own, its body `body` in
+    /// `DATA` as the windows allow — a piece at a time where it is written
+    /// on as it is read, never gathered, the stream ended with its last
+    /// byte — and read its answer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::send`], and where `body` could not be written whole.
+    pub fn send_from<E: From<NetError>>(
+        &mut self,
+        request: &Request,
+        body: Streamed<'_, E>,
+    ) -> Result<Response, E> {
+        let id = self.opened()?;
+        let fields = request_fields(&self.scheme, request);
+        let length = body.length();
+        self.connection.together(|connection| {
+            connection.send_headers(id, &fields, length == 0)?;
+            if length > 0 {
+                body.write(&mut Data {
+                    connection,
+                    id,
+                    left: length,
+                })?;
+            }
+            Ok::<(), E>(())
+        })?;
+        Ok(self.answered(id)?)
+    }
+
+    /// The stream the next request goes on, opened.
+    fn opened(&mut self) -> Result<u32, NetError> {
         if let Some((last, code)) = self.connection.goaway {
             let mut failure = NetError::new(format!(
                 "the server went away ({code:?}) after stream {last}; the request was not sent"
@@ -73,15 +108,11 @@ impl<S: Read + Write> Client<S> {
         }
         self.next += 2;
         self.connection.open(id);
-        let fields = request_fields(&self.scheme, request);
-        let bodiless = request.body.is_empty();
-        self.connection.together(|connection| {
-            connection.send_headers(id, &fields, bodiless)?;
-            if !bodiless {
-                connection.send_data(id, &request.body, true)?;
-            }
-            Ok(())
-        })?;
+        Ok(id)
+    }
+
+    /// The answer on stream `id`, read whole.
+    fn answered(&mut self, id: u32) -> Result<Response, NetError> {
         while self
             .connection
             .streams
@@ -146,6 +177,39 @@ impl<S: Read + Write> Client<S> {
     /// already gone is not a failure: every answer was read.
     pub fn close(mut self) {
         let _ = self.connection.go_away(ErrorCode::NoError, "");
+    }
+}
+
+/// A request's body written in `DATA` on stream `id` as it comes, its
+/// stream ended with its last byte: each piece is released to the
+/// connection as it is written, so what the connection holds is a piece,
+/// never the body (open problem 38, 2026-12-02). A body held in memory is
+/// one piece, and goes out with its head in one write, as it always did.
+struct Data<'c, S> {
+    connection: &'c mut Connection<S>,
+    id: u32,
+    /// What the body has still to write: its last piece ends the stream.
+    left: u64,
+}
+
+impl<S: Read + Write> Write for Data<'_, S> {
+    fn write(&mut self, piece: &[u8]) -> io::Result<usize> {
+        if piece.is_empty() {
+            return Ok(0);
+        }
+        let end = piece.len() as u64 >= self.left;
+        self.connection
+            .send_data(self.id, piece, end)
+            .and_then(|()| self.connection.release())
+            .map_err(|failed| {
+                io::Error::new(failed.io.unwrap_or(ErrorKind::Other), failed.message)
+            })?;
+        self.left = self.left.saturating_sub(piece.len() as u64);
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

@@ -2,19 +2,19 @@
 //! the framing its body needs, the body and, where it has one, the
 //! trailer.
 
-use std::io::Write;
+use std::io::{self, Write};
 
 use super::body::frames;
 use super::find;
+use super::streamed::Streamed;
 use crate::NetError;
 use crate::head::write_fields;
 
-/// One message as it is written: its first line, headers, body and
-/// trailer.
+/// One message as it is written: its first line, headers and trailer; its
+/// body is handed beside it, its length known before it is read.
 pub(super) struct Message<'a> {
     pub(super) first: &'a str,
     pub(super) headers: &'a [(String, String)],
-    pub(super) body: &'a [u8],
     pub(super) trailers: &'a [(String, String)],
     /// Whether the connection is said to close after this message where
     /// its headers name no `Connection` of their own; HTTP/1.1 keeps it
@@ -25,19 +25,20 @@ pub(super) struct Message<'a> {
     pub(super) bodiless: bool,
 }
 
-/// One message: its first line, its headers, the length, the connection
-/// closing where the message asks and no header says otherwise, the blank
-/// line and the body —
-/// or, where it has a trailer, the body as one chunk and the trailer after
-/// the last; an answer that carries no body writes no length and no body.
-/// The framing is this writer's alone: a `Content-Length` or
+/// One message: its first line, its headers, the length `body` has, the
+/// connection closing where the message asks and no header says
+/// otherwise, the blank line and the body as it is written — or, where it
+/// has a trailer, the body as one chunk and the trailer after the last;
+/// an answer that carries no body writes no length and no body. The
+/// framing is this writer's alone: a `Content-Length` or
 /// `Transfer-Encoding` among the headers or trailers it is handed is not
-/// written.
-pub(super) fn write_message(
+/// written. The body is never held here: what it is written from is.
+pub(super) fn write_message<E: From<NetError>>(
     writer: &mut impl Write,
     message: &Message<'_>,
+    body: Streamed<'_, E>,
     what: &str,
-) -> Result<(), NetError> {
+) -> Result<(), E> {
     let lines = |fields: &[(String, String)]| {
         let mut lines = String::new();
         write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)));
@@ -48,30 +49,31 @@ pub(super) fn write_message(
     } else {
         ""
     };
-    let (first, fields, body) = (message.first, lines(message.headers), message.body);
-    let length = body.len();
+    let (first, fields, length) = (message.first, lines(message.headers), body.length());
     let (head, tail) = if message.bodiless {
         (format!("{first}\r\n{fields}{close}\r\n"), String::new())
     } else if message.trailers.is_empty() {
         let head = format!("{first}\r\n{fields}Content-Length: {length}\r\n{close}\r\n");
         (head, String::new())
     } else {
-        let chunk = if body.is_empty() {
+        let chunk = if length == 0 {
             String::new()
         } else {
             format!("{length:x}\r\n")
         };
         let head = format!("{first}\r\n{fields}Transfer-Encoding: chunked\r\n{close}\r\n{chunk}");
-        let end = if body.is_empty() { "" } else { "\r\n" };
+        let end = if length == 0 { "" } else { "\r\n" };
         (head, format!("{end}0\r\n{}\r\n", lines(message.trailers)))
     };
-    let body = if message.bodiless { &[][..] } else { body };
+    let failed = |broke: io::Error| E::from(NetError::from_io(&format!("writing {what}"), &broke));
+    writer.write_all(head.as_bytes()).map_err(failed)?;
+    if !message.bodiless {
+        body.write(writer)?;
+    }
     writer
-        .write_all(head.as_bytes())
-        .and_then(|()| writer.write_all(body))
-        .and_then(|()| writer.write_all(tail.as_bytes()))
+        .write_all(tail.as_bytes())
         .and_then(|()| writer.flush())
-        .map_err(|failed| NetError::from_io(&format!("writing {what}"), &failed))
+        .map_err(failed)
 }
 
 #[cfg(test)]

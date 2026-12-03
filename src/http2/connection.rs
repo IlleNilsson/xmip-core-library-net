@@ -116,7 +116,7 @@ impl<S: Read + Write> Connection<S> {
                 .write_all(PREFACE)
                 .map_err(|failed| NetError::from_io("writing the preface", &failed))?;
         }
-        connection.together(|connection| {
+        connection.together(|connection| -> Result<(), NetError> {
             connection.emit(&Frame::new(Kind::Settings, 0, 0, local.encode()))?;
             let opened = limits.window() - DEFAULT_WINDOW;
             if opened > 0 {
@@ -158,21 +158,23 @@ impl<S: Read + Write> Connection<S> {
 
     /// What `build` emits written as one write, flushed once: a message's
     /// header block, body and trailers, which the peer reads together, go
-    /// out as one record and one call to the system rather than one each.
+    /// out as one record and one call to the system rather than one each;
+    /// what `build` releases on the way — a body written on as it is read —
+    /// goes out as it is released.
     ///
     /// # Errors
     ///
     /// `build`'s own, or where the connection broke.
-    pub(super) fn together<T>(
+    pub(super) fn together<T, E: From<NetError>>(
         &mut self,
-        build: impl FnOnce(&mut Self) -> Result<T, NetError>,
-    ) -> Result<T, NetError> {
+        build: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.held = Some(Vec::new());
         let made = build(self);
         let written = self.release();
         self.held = None;
         let made = made?;
-        written.map(|()| made)
+        Ok(written.map(|()| made)?)
     }
 
     /// What is held written now, holding on: before a wait on the peer,
