@@ -10,10 +10,13 @@
 //! request smuggled into the next. The two fields are the writer's alone
 //! ([`frames`]). Until 2026-11-22 the first field of each name framed the
 //! body, a `Transfer-Encoding` won over a `Content-Length` beside it, and a
-//! caller's own framing fields were written beside the writer's.
+//! caller's own framing fields were written beside the writer's. A chunk's
+//! size line is read as strictly (`super::chunk`): until 2026-12-05 it
+//! ended at a bare LF, and its extension was passed over unread.
 
 use std::io::BufRead;
 
+use super::chunk;
 use crate::head::read_head;
 use crate::read;
 use crate::{MAX_BODY, NetError};
@@ -115,19 +118,17 @@ pub(super) fn read(
     }
 }
 
-/// A chunked body, put back together, and the lines of its trailer.
+/// A chunked body, put back together, and the lines of its trailer: each
+/// size line ended at its CRLF alone and read by its grammar
+/// ([`super::chunk::size`]), each chunk's data followed by its CRLF.
 fn unchunk(reader: &mut impl BufRead) -> Result<(Vec<u8>, Vec<String>), NetError> {
     let broken = || NetError::new("a chunked body is broken");
     let read = |failed: std::io::Error| NetError::from_io("reading a chunk", &failed);
     let mut whole = Vec::new();
 
     loop {
-        let line = read::line(reader)?.ok_or_else(broken)?;
-        let size = line.split(';').next().unwrap_or_default().trim();
-        let size = Some(size)
-            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|digits| usize::from_str_radix(digits, 16).ok())
-            .ok_or_else(broken)?;
+        let line = read::crlf_line(reader)?.ok_or_else(broken)?;
+        let size = chunk::size(&line)?;
 
         if size == 0 {
             return Ok((whole, read_head(reader)?));
@@ -194,5 +195,33 @@ mod tests {
             let read = read_request(&mut request.as_bytes()).expect(fields);
             assert_eq!(read.expect("one").body, b"abc", "{fields:?}");
         }
+    }
+
+    /// Open problem 99, 2026-12-05: a size line ended at a bare LF, and an
+    /// extension was passed over unread, a bare CR in it included, where a
+    /// reader in front of Xmip ends them elsewhere.
+    #[test]
+    fn a_chunk_size_line_two_readers_can_end_apart_is_refused() {
+        let head = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let tail = "0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n";
+        for chunk in [
+            "3\nabc\r\n",
+            "3;x=y\nabc\r\n",
+            "3;x\ry\r\nabc\r\n",
+            "3;\"x\r\nabc\r\n",
+            " 3\r\nabc\r\n",
+        ] {
+            let request = format!("{head}{chunk}{tail}");
+            let refused = read_request(&mut request.as_bytes()).expect_err(chunk);
+            assert_eq!(refused.io, None, "the peer's failure: {chunk:?}");
+        }
+        let last = format!("{head}3;name=\"a;b\"\r\nabc\r\n0;end\r\n\r\n");
+        let read = read_request(&mut last.as_bytes()).expect("read");
+        assert_eq!(read.expect("one").body, b"abc", "extensions passed over");
+        let bare = format!("{head}3\r\nabc\r\n0\n\r\n");
+        assert!(
+            read_request(&mut bare.as_bytes()).is_err(),
+            "the last chunk"
+        );
     }
 }

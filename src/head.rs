@@ -60,8 +60,9 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Vec<String>, NetError> {
 ///
 /// What two readers can read apart, refused rather than repaired (RFC 9112
 /// sections 2.2, 5.1 and 5.2; RFC 9110 section 5.5): a line folded onto the
-/// one before it, a name that is not a token — whitespace before its colon,
-/// or no name at all — and a value holding a CR or a NUL.
+/// one before it, and a field [`field`] refuses — a name that is not a
+/// token, whitespace before its colon or no name at all, or a value holding
+/// a CR or a NUL.
 pub fn fields(lines: &[String]) -> Result<Vec<(String, String)>, NetError> {
     let mut fields = Vec::with_capacity(lines.len());
     for line in lines {
@@ -73,20 +74,34 @@ pub fn fields(lines: &[String]) -> Result<Vec<(String, String)>, NetError> {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if name.is_empty() || !name.chars().all(token_character) {
-            return Err(NetError::new(format!(
-                "a field name that is not a token: {name:?}"
-            )));
-        }
-        if value.contains(['\r', '\0']) {
-            return Err(NetError::new(format!(
-                "the field {name} holds a CR or a NUL"
-            )));
-        }
+        field(name, value)?;
         let value = value.trim_matches([' ', '\t']);
         fields.push((name.to_string(), value.to_string()));
     }
     Ok(fields)
+}
+
+/// Refuse a field no head may carry, read or written: a name that is not a
+/// token, and a value holding a CR, an LF or a NUL, which RFC 9110 section
+/// 5.5 allows in none. Read, such a field is one two readers can read
+/// apart; written, it would end its line early and write a field, or a
+/// request, of its own (header injection).
+///
+/// # Errors
+///
+/// Where `name` or `value` is such, said in words.
+pub fn field(name: &str, value: &str) -> Result<(), NetError> {
+    if name.is_empty() || !name.chars().all(token_character) {
+        return Err(NetError::new(format!(
+            "a field name that is not a token: {name:?}"
+        )));
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(NetError::new(format!(
+            "the field {name} holds a CR, an LF or a NUL"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `character` may stand in a token, which a field name is (RFC
@@ -99,14 +114,30 @@ pub fn token_character(character: char) -> bool {
 
 /// `fields` appended to `head` as they are written, `name: value` and a
 /// CRLF each; the blank line that ends a head is the caller's, after
-/// whatever framing it adds.
-pub fn write_fields<'a>(head: &mut String, fields: impl IntoIterator<Item = &'a (String, String)>) {
+/// whatever framing it adds. Every HTTP/1.1 head Xmip writes, a request's,
+/// an answer's, a trailer's and HTTPU's, is written here. Until 2026-12-05
+/// a value was written as handed, so one from a Message's context, a
+/// configured header or a secret holding a CR or an LF wrote a field of
+/// its own (open problem 287).
+///
+/// # Errors
+///
+/// Where a field is one no head may carry ([`field`]): nothing of
+/// `fields` is appended then.
+pub fn write_fields<'a>(
+    head: &mut String,
+    fields: impl IntoIterator<Item = &'a (String, String)>,
+) -> Result<(), NetError> {
+    let mut lines = String::new();
     for (name, value) in fields {
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push_str("\r\n");
+        field(name, value)?;
+        lines.push_str(name);
+        lines.push_str(": ");
+        lines.push_str(value);
+        lines.push_str("\r\n");
     }
+    head.push_str(&lines);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -121,7 +152,7 @@ mod tests {
             ("EXT".to_string(), String::new()),
         ];
         let mut head = String::from("NOTIFY * HTTP/1.1\r\n");
-        write_fields(&mut head, &written);
+        write_fields(&mut head, &written).expect("written");
         assert_eq!(head, "NOTIFY * HTTP/1.1\r\nHost: x\r\nEXT: \r\n");
         head.push_str("\r\n");
         let read = read_head(&mut head.as_bytes()).expect("read");
@@ -150,6 +181,37 @@ mod tests {
         }
         assert!("!#$%&'*+-.^_`|~0aZ".chars().all(token_character));
         assert!(!" \"(),/:;<=>?@[\\]{}é".chars().any(token_character));
+    }
+
+    /// Open problem 287, 2026-12-05: a value holding a CR, an LF or a NUL
+    /// was written as handed, ending its line early and writing a header
+    /// of its own.
+    #[test]
+    fn a_field_that_would_end_its_line_is_refused_and_nothing_is_written() {
+        let injected = [
+            ("X-Said", "a\r\nContent-Length: 0"),
+            ("X-Said", "a\nSet-Cookie: x=1"),
+            ("X-Said", "a\rb"),
+            ("X-Said", "a\0b"),
+            ("X-Said\r\nContent-Length", "0"),
+            ("X Said", "a"),
+            ("", "a"),
+        ];
+        for (name, value) in injected {
+            let fields = [
+                ("Host".to_string(), "x".to_string()),
+                (name.to_string(), value.to_string()),
+            ];
+            let mut head = String::from("GET / HTTP/1.1\r\n");
+            let refused = write_fields(&mut head, &fields).expect_err(value);
+            assert_eq!(refused.io, None, "{name:?}: {value:?}");
+            assert!(refused.message.contains("field"), "{refused}");
+            assert_eq!(head, "GET / HTTP/1.1\r\n", "nothing of it written");
+        }
+        assert!(
+            field("X-Said", "a \tb\u{e9}").is_ok(),
+            "space, tab, obs-text"
+        );
     }
 
     #[test]

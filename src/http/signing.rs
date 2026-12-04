@@ -21,7 +21,8 @@ use crate::NetError;
 ///
 /// # Errors
 ///
-/// Where `scope` holds a line break, which would end its line early.
+/// Where `scope` holds a line break, which would end its line early, or the
+/// request's head is one its writer refuses (`super::message::framed`).
 pub fn challenge(scope: &str, request: &Request, length: u64) -> Result<Vec<u8>, NetError> {
     if scope.contains(['\r', '\n']) {
         return Err(NetError::new("a signing scope holds a line break"));
@@ -34,7 +35,7 @@ pub fn challenge(scope: &str, request: &Request, length: u64) -> Result<Vec<u8>,
         close: false,
         bodiless: false,
     };
-    let (head, _) = framed(&message, length);
+    let (head, _) = framed(&message, length)?;
     let mut challenge = Vec::with_capacity(scope.len() + 2 + head.len() + request.body.len());
     challenge.extend_from_slice(scope.as_bytes());
     challenge.extend_from_slice(b"\r\n");

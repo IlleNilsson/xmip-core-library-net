@@ -39,7 +39,7 @@ pub(super) fn write_message<E: From<NetError>>(
     body: Streamed<'_, E>,
     what: &str,
 ) -> Result<(), E> {
-    let (head, tail) = framed(message, body.length());
+    let (head, tail) = framed(message, body.length())?;
     let failed = |broke: io::Error| E::from(NetError::from_io(&format!("writing {what}"), &broke));
     writer.write_all(head.as_bytes()).map_err(failed)?;
     if !message.bodiless {
@@ -55,19 +55,31 @@ pub(super) fn write_message<E: From<NetError>>(
 /// [`write_message`] writes them: the head, its framing included, and the
 /// chunked tail where the message has a trailer. A signature over a
 /// request's head signs these bytes (`super::signing`).
-pub(super) fn framed(message: &Message<'_>, length: u64) -> (String, String) {
+///
+/// # Errors
+///
+/// Where the first line holds a CR, an LF or a NUL, or a header or trailer
+/// is one no head may carry (`crate::head::field`): nothing is written,
+/// rather than a line ended early (open problem 287).
+pub(super) fn framed(message: &Message<'_>, length: u64) -> Result<(String, String), NetError> {
     let lines = |fields: &[(String, String)]| {
         let mut lines = String::new();
-        write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)));
-        lines
+        write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)))?;
+        Ok::<_, NetError>(lines)
     };
     let close = if message.close && find(message.headers, "connection").is_none() {
         "Connection: close\r\n"
     } else {
         ""
     };
-    let (first, fields) = (message.first, lines(message.headers));
-    if message.bodiless {
+    let first = message.first;
+    if first.contains(['\r', '\n', '\0']) {
+        return Err(NetError::new(format!(
+            "a first line that holds a CR, an LF or a NUL: {first:?}"
+        )));
+    }
+    let fields = lines(message.headers)?;
+    Ok(if message.bodiless {
         (format!("{first}\r\n{fields}{close}\r\n"), String::new())
     } else if message.trailers.is_empty() {
         let head = format!("{first}\r\n{fields}Content-Length: {length}\r\n{close}\r\n");
@@ -80,8 +92,8 @@ pub(super) fn framed(message: &Message<'_>, length: u64) -> (String, String) {
         };
         let head = format!("{first}\r\n{fields}Transfer-Encoding: chunked\r\n{close}\r\n{chunk}");
         let end = if length == 0 { "" } else { "\r\n" };
-        (head, format!("{end}0\r\n{}\r\n", lines(message.trailers)))
-    }
+        (head, format!("{end}0\r\n{}\r\n", lines(message.trailers)?))
+    })
 }
 
 #[cfg(test)]
@@ -129,5 +141,28 @@ mod tests {
         let unchanged = Response::new(304).header("Content-Length", "7");
         write_response(&mut written, &unchanged).expect("written");
         assert!(!String::from_utf8_lossy(&written).contains("Length"));
+    }
+
+    /// Open problem 287, 2026-12-05: a header, a trailer or a request line
+    /// holding a CR, an LF or a NUL wrote a header, or a request, of its
+    /// own. Each is refused in words and nothing reaches the wire.
+    #[test]
+    fn a_head_that_would_end_a_line_early_is_refused_before_anything_is_written() {
+        let smuggled = "a\r\nContent-Length: 0\r\n\r\nGET /admin HTTP/1.1";
+        for value in [smuggled, "a\nb", "a\0b"] {
+            let request = Request::new("POST", "/").header("X-Said", value).body(b"x");
+            let mut written = Vec::new();
+            let refused = write_request(&mut written, &request).expect_err(value);
+            assert!(refused.message.contains("X-Said"), "{refused}");
+            assert!(written.is_empty(), "{value:?}");
+            let answer = Response::new(200).body(b"x").trailer("grpc-message", value);
+            let refused = write_response(&mut written, &answer).expect_err(value);
+            assert!(refused.message.contains("grpc-message"), "{refused}");
+            assert!(written.is_empty(), "{value:?}");
+        }
+        let target = Request::new("GET", "/a HTTP/1.1\r\nHost: b\r\n\r\nGET /c");
+        let mut written = Vec::new();
+        assert!(write_request(&mut written, &target).is_err());
+        assert!(written.is_empty(), "the request line too");
     }
 }

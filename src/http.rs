@@ -44,6 +44,7 @@ use codec::percent::decode_pairs;
 use message::{Message, write_message};
 
 mod body;
+mod chunk;
 pub mod date;
 mod message;
 mod request;
@@ -102,7 +103,9 @@ pub fn exchange_kept<S: Read + Write, E: From<NetError>>(
 ///
 /// # Errors
 ///
-/// Where the connection broke.
+/// Where the connection broke, or the request line or a header holds what
+/// would end its line early — a CR, an LF or a NUL — or a header's name is
+/// not a token (`crate::head::field`): refused before anything is written.
 pub fn write_request(writer: &mut impl Write, request: &Request) -> Result<(), NetError> {
     write(writer, request, Streamed::held(&request.body), true)
 }
@@ -136,7 +139,8 @@ fn request_line(request: &Request) -> String {
 ///
 /// # Errors
 ///
-/// Where the connection broke.
+/// As [`write_request`]: where the connection broke, or the status line, a
+/// header or a trailer would end its line early.
 pub fn write_response(writer: &mut impl Write, response: &Response) -> Result<(), NetError> {
     let phrase = if response.reason.is_empty() {
         reason(response.status)

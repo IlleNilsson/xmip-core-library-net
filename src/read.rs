@@ -98,6 +98,35 @@ pub fn line_within(reader: &mut impl BufRead, ceiling: usize) -> Result<Option<S
         .map_err(|_| NetError::new("a line that is not UTF-8"))
 }
 
+/// The next line ended at a CRLF and nowhere else, the CRLF taken off;
+/// `None` where the connection ended before it began: a line two readers
+/// must end at one place, a chunk's size line (RFC 9112 section 7.1), where
+/// [`line`] also ends one at a bare LF as a head's lines may be (section
+/// 2.2).
+///
+/// # Errors
+///
+/// Where the connection could not be read, the line ran past
+/// [`MAX_LINE`], it ended at a bare LF or at the connection's end, or it is
+/// not UTF-8: each but the first the peer's failure.
+pub fn crlf_line(reader: &mut impl BufRead) -> Result<Option<String>, NetError> {
+    let mut raw = Vec::new();
+    if until(reader, b'\n', MAX_LINE, &mut raw)? == 0 {
+        return Ok(None);
+    }
+    if !raw.ends_with(b"\r\n") {
+        return Err(NetError::new(if raw.ends_with(b"\n") {
+            "a line that ends at a bare LF where a CRLF is due"
+        } else {
+            "a line the connection ended before its CRLF"
+        }));
+    }
+    raw.truncate(raw.len() - 2);
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|_| NetError::new("a line that is not UTF-8"))
+}
+
 /// Everything up to the connection's end, which must come within
 /// `ceiling` bytes.
 ///
@@ -226,6 +255,22 @@ mod tests {
     #[test]
     fn a_line_that_is_not_utf8_is_refused_not_repaired() {
         assert!(line(&mut &b"caf\xe9\r\n"[..]).is_err());
+        assert!(crlf_line(&mut &b"caf\xe9\r\n"[..]).is_err());
+    }
+
+    #[test]
+    fn a_crlf_line_ends_at_a_crlf_and_nowhere_else() {
+        let mut reader = &b"5;a=b\r\nrest"[..];
+        let read = crlf_line(&mut reader).expect("read");
+        assert_eq!(read.as_deref(), Some("5;a=b"));
+        assert_eq!(reader, b"rest");
+        assert_eq!(crlf_line(&mut &b""[..]).expect("ended"), None);
+        for refused in [&b"5\n"[..], b"5\n\r\n", b"5", b"5\r"] {
+            let failure = crlf_line(&mut &refused[..]).expect_err("no CRLF");
+            assert_eq!(failure.io, None, "{refused:?}");
+        }
+        let flood = vec![b'a'; MAX_LINE + 1];
+        assert!(crlf_line(&mut flood.as_slice()).is_err(), "bounded");
     }
 
     #[test]
