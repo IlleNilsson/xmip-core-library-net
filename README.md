@@ -41,7 +41,7 @@ the name the peer's address travels under is
 and another reads.
 
 Moving a Stream over HTTP is the http transport's
-([xmip-core-transport-http](https://github.com/IlleNilsson/xmip-core-transport-http)),
+([xmip-core-transport-http](https://github.com/xmip-io/xmip-core-transport-http)),
 not this client's.
 
 `architecture.toml` carries the maturity.
