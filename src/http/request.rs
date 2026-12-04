@@ -1,0 +1,78 @@
+//! One HTTP request, whichever version carried it: its method, its path
+//! and query, its headers and its body.
+
+use codec::percent::encode_pairs;
+
+use super::find;
+
+/// One request, as the asking side builds it and the answering side reads
+/// it. `Host` is one of its headers, written as it is given: a signature
+/// that covers it signs what travels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    /// The path as it travels: percent-encoded, opening with `/`.
+    pub path: String,
+    /// The query as names and values, before encoding.
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// `method` on `path`, no query, no headers, no body.
+    #[must_use]
+    pub fn new(method: &str, path: impl Into<String>) -> Self {
+        Self {
+            method: method.to_string(),
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+
+    /// With one more query parameter.
+    #[must_use]
+    pub fn query(mut self, name: &str, value: &str) -> Self {
+        self.query.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// With one more header.
+    #[must_use]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// With `bytes` as the body.
+    #[must_use]
+    pub fn body(mut self, bytes: &[u8]) -> Self {
+        self.body = bytes.to_vec();
+        self
+    }
+
+    /// One header's value, however it was capitalized.
+    #[must_use]
+    pub fn header_value(&self, name: &str) -> Option<&str> {
+        find(&self.headers, name)
+    }
+
+    /// One query parameter's value.
+    #[must_use]
+    pub fn query_value(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The request target as the request line carries it: the path, and the
+    /// query encoded and joined.
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.query.is_empty() {
+            return self.path.clone();
+        }
+        format!("{}?{}", self.path, encode_pairs(&self.query))
+    }
+}

@@ -40,91 +40,22 @@ use std::io::{BufRead, BufReader, Read, Write};
 use crate::NetError;
 use crate::head::{fields, read_head};
 use body::Framing;
-use codec::percent::{decode_pairs, encode_pairs};
+use codec::percent::decode_pairs;
 use message::{Message, write_message};
 
 mod body;
 pub mod date;
 mod message;
+mod request;
 mod response;
+pub mod signing;
 mod streamed;
 mod version;
 
+pub use request::Request;
 pub use response::Response;
 pub use streamed::Streamed;
 pub use version::Version;
-
-/// One request, as the asking side builds it and the answering side reads
-/// it. `Host` is one of its headers, written as it is given: a signature
-/// that covers it signs what travels.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Request {
-    pub method: String,
-    /// The path as it travels: percent-encoded, opening with `/`.
-    pub path: String,
-    /// The query as names and values, before encoding.
-    pub query: Vec<(String, String)>,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-}
-
-impl Request {
-    /// `method` on `path`, no query, no headers, no body.
-    #[must_use]
-    pub fn new(method: &str, path: impl Into<String>) -> Self {
-        Self {
-            method: method.to_string(),
-            path: path.into(),
-            ..Self::default()
-        }
-    }
-
-    /// With one more query parameter.
-    #[must_use]
-    pub fn query(mut self, name: &str, value: &str) -> Self {
-        self.query.push((name.to_string(), value.to_string()));
-        self
-    }
-
-    /// With one more header.
-    #[must_use]
-    pub fn header(mut self, name: &str, value: &str) -> Self {
-        self.headers.push((name.to_string(), value.to_string()));
-        self
-    }
-
-    /// With `bytes` as the body.
-    #[must_use]
-    pub fn body(mut self, bytes: &[u8]) -> Self {
-        self.body = bytes.to_vec();
-        self
-    }
-
-    /// One header's value, however it was capitalized.
-    #[must_use]
-    pub fn header_value(&self, name: &str) -> Option<&str> {
-        find(&self.headers, name)
-    }
-
-    /// One query parameter's value.
-    #[must_use]
-    pub fn query_value(&self, name: &str) -> Option<&str> {
-        self.query
-            .iter()
-            .find(|(candidate, _)| candidate == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// The request target as the request line carries it: the path, and the
-    /// query encoded and joined.
-    #[must_use]
-    pub fn target(&self) -> String {
-        if self.query.is_empty() {
-            return self.path.clone();
-        }
-        format!("{}?{}", self.path, encode_pairs(&self.query))
-    }
-}
 
 /// Write `request` over `stream` and read its answer.
 ///
@@ -184,7 +115,7 @@ fn write<E: From<NetError>>(
     body: Streamed<'_, E>,
     close: bool,
 ) -> Result<(), E> {
-    let first = format!("{} {} HTTP/1.1", request.method, request.target());
+    let first = request_line(request);
     let message = Message {
         first: &first,
         headers: &request.headers,
@@ -193,6 +124,11 @@ fn write<E: From<NetError>>(
         bodiless: false,
     };
     write_message(writer, &message, body, "the request")
+}
+
+/// `request`'s request line, as it travels.
+fn request_line(request: &Request) -> String {
+    format!("{} {} HTTP/1.1", request.method, request.target())
 }
 
 /// Write `response`, flushed, as [`write_request`] writes a request; an
@@ -299,6 +235,23 @@ fn status_line(line: &str) -> Result<(u16, &str), NetError> {
 /// the body is broken or over [`crate::MAX_BODY`]: each but the first the
 /// peer's failure, which [`refuse`] answers.
 pub fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, NetError> {
+    let Some(mut request) = read_request_head(reader)? else {
+        return Ok(None);
+    };
+    let (body, _) = body::read(reader, body::framing(&request.headers, false)?)?;
+    request.body = body;
+    Ok(Some(request))
+}
+
+/// One request's head off `reader`, its body left unread and the request's
+/// empty, or `None` where nothing was sent: what a signature over a request
+/// whose body is sent apart reads, the body hashed or counted beside it.
+///
+/// # Errors
+///
+/// Where the reader broke, the request line is unreadable, or a field is one
+/// two readers could read apart.
+pub fn read_request_head(reader: &mut impl BufRead) -> Result<Option<Request>, NetError> {
     let head = read_head(reader)?;
     let Some(line) = head.first() else {
         return Ok(None);
@@ -310,14 +263,12 @@ pub fn read_request(reader: &mut impl BufRead) -> Result<Option<Request>, NetErr
         )));
     };
     let (path, query) = split_target(target);
-    let headers = fields(&head[1..])?;
-    let (body, _) = body::read(reader, body::framing(&headers, false)?)?;
     Ok(Some(Request {
         method: method.to_string(),
         path,
         query,
-        headers,
-        body,
+        headers: fields(&head[1..])?,
+        body: Vec::new(),
     }))
 }
 

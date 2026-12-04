@@ -39,6 +39,23 @@ pub(super) fn write_message<E: From<NetError>>(
     body: Streamed<'_, E>,
     what: &str,
 ) -> Result<(), E> {
+    let (head, tail) = framed(message, body.length());
+    let failed = |broke: io::Error| E::from(NetError::from_io(&format!("writing {what}"), &broke));
+    writer.write_all(head.as_bytes()).map_err(failed)?;
+    if !message.bodiless {
+        body.write(writer)?;
+    }
+    writer
+        .write_all(tail.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(failed)
+}
+
+/// What goes before a body of `length` bytes and after it, as
+/// [`write_message`] writes them: the head, its framing included, and the
+/// chunked tail where the message has a trailer. A signature over a
+/// request's head signs these bytes (`super::signing`).
+pub(super) fn framed(message: &Message<'_>, length: u64) -> (String, String) {
     let lines = |fields: &[(String, String)]| {
         let mut lines = String::new();
         write_fields(&mut lines, fields.iter().filter(|(name, _)| !frames(name)));
@@ -49,8 +66,8 @@ pub(super) fn write_message<E: From<NetError>>(
     } else {
         ""
     };
-    let (first, fields, length) = (message.first, lines(message.headers), body.length());
-    let (head, tail) = if message.bodiless {
+    let (first, fields) = (message.first, lines(message.headers));
+    if message.bodiless {
         (format!("{first}\r\n{fields}{close}\r\n"), String::new())
     } else if message.trailers.is_empty() {
         let head = format!("{first}\r\n{fields}Content-Length: {length}\r\n{close}\r\n");
@@ -64,16 +81,7 @@ pub(super) fn write_message<E: From<NetError>>(
         let head = format!("{first}\r\n{fields}Transfer-Encoding: chunked\r\n{close}\r\n{chunk}");
         let end = if length == 0 { "" } else { "\r\n" };
         (head, format!("{end}0\r\n{}\r\n", lines(message.trailers)))
-    };
-    let failed = |broke: io::Error| E::from(NetError::from_io(&format!("writing {what}"), &broke));
-    writer.write_all(head.as_bytes()).map_err(failed)?;
-    if !message.bodiless {
-        body.write(writer)?;
     }
-    writer
-        .write_all(tail.as_bytes())
-        .and_then(|()| writer.flush())
-        .map_err(failed)
 }
 
 #[cfg(test)]
